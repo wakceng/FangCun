@@ -1,0 +1,16 @@
+/需求分析/
+.build/
+.swiftpm/
+build/
+dist/
+.DS_Store
+*.xcuserstate
+*.dSYM/
+*.memgraph
+*.trace/
+.env
+.env.*
+!.env.example
+*.p12
+*.pfx
+*.key
