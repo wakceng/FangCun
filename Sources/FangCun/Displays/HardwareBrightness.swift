@@ -2,15 +2,24 @@ import Foundation
 import FangCunCore
 import DisplayBridge
 
+/// The service can be checked against a fake backend without opening a display.
+protocol BrightnessBackend: AnyObject, Sendable {
+    func reset()
+    func read(displayID: UInt32, isBuiltIn: Bool) -> BrightnessReading
+    func set(displayID: UInt32, isBuiltIn: Bool, normalized: Double,
+             baseline: BrightnessReading?, isCancelled: () -> Bool) -> BrightnessReading
+}
+
 /// One instance on one serial utility queue. A caller must reset after display
 /// reconfiguration/wake, and must discard results for a stale display generation.
-final class HardwareBrightness: @unchecked Sendable {
+final class HardwareBrightness: BrightnessBackend, @unchecked Sendable {
     private var connections: [UInt32: OpaquePointer] = [:]
     private struct ValidatedRead {
         let reading: BrightnessReading
         let uptime: TimeInterval
     }
     private var validatedReads: [UInt32: ValidatedRead] = [:]
+    private var pendingVerification: [UInt32: (target: UInt16, maximum: UInt16)] = [:]
 
     deinit { reset() }
 
@@ -18,6 +27,7 @@ final class HardwareBrightness: @unchecked Sendable {
         connections.values.forEach(fc_display_close)
         connections.removeAll()
         validatedReads.removeAll()
+        pendingVerification.removeAll()
     }
 
     func read(displayID: UInt32, isBuiltIn: Bool = false) -> BrightnessReading {
@@ -35,6 +45,10 @@ final class HardwareBrightness: @unchecked Sendable {
         }
         let reading = BrightnessReading(displayID: displayID, status: .available, current: current, maximum: maximum,
             detail: "已读取硬件亮度", transport: transport)
+        if let pending = pendingVerification[displayID], pending.maximum == maximum,
+           abs(Int(current) - Int(pending.target)) <= confirmationTolerance(handle, maximum: maximum) {
+            pendingVerification[displayID] = nil
+        }
         validatedReads[displayID] = ValidatedRead(reading: reading, uptime: ProcessInfo.processInfo.systemUptime)
         return reading
     }
@@ -58,24 +72,46 @@ final class HardwareBrightness: @unchecked Sendable {
         // A module disable, sleep or hotplug may occur while preflight read was
         // blocked on I2C. Check again before starting the setting transaction.
         guard !isCancelled() else { return before }
-        // Fine steps may map to the same integer on a coarse device. The
-        // baseline already confirms that raw target; preserve exact intent in
-        // the service without sending an identical hardware command.
-        if before.current == target { return before }
+        // Fine steps may map to the same integer on a coarse DDC device.
+        // Preserve that optimization only when no older write is pending.
+        // A previous native Set can still be animating toward a different
+        // target. Even if Get currently equals this new target, submit the new
+        // Set to cancel that older motion instead of incorrectly treating it
+        // as a no-op (e.g. fast down then up returning to the initial value).
+        // Native backlight animations can also originate outside this app, so
+        // every explicit native Set must replace even an unknown older motion.
+        if fc_display_is_native(handle) == 0, before.current == target,
+           pendingVerification[displayID] == nil { return before }
         validatedReads[displayID] = nil
         let result = fc_display_write(handle, target)
         guard result == 0 else { return failure(displayID: displayID, code: result, transport: before.transport) }
+        pendingVerification[displayID] = (target, maximum)
+        guard !isCancelled() else {
+            return BrightnessReading(displayID: displayID, status: .notChecked, detail: "亮度操作已被更新或取消")
+        }
         // The transport itself enforces the post-Set interval; another sleep
         // here would add delay before the mandatory query/readback sequence.
         let after = read(displayID: displayID, isBuiltIn: isBuiltIn)
-        guard after.status == .available, let actual = after.current else { return after }
-        let tolerance = max(1, Int(maximum) / 100)
+        guard after.status == .available, let actual = after.current else {
+            guard after.status == .temporarilyUnavailable else { return after }
+            return BrightnessReading(displayID: displayID, status: .temporarilyUnavailable,
+                maximum: maximum, detail: "已发送亮度目标，但读回尚未确认", transport: before.transport,
+                errorCode: after.errorCode, unconfirmedTarget: target)
+        }
+        // Native values use a 0...10000 scale. A 1% tolerance would accept an
+        // in-flight animation up to 100 raw units away from the requested value.
+        let tolerance = confirmationTolerance(handle, maximum: maximum)
         guard after.maximum == maximum, abs(Int(actual) - Int(target)) <= tolerance else {
             validatedReads[displayID] = nil
             return BrightnessReading(displayID: displayID, status: .temporarilyUnavailable,
-                detail: "已发送亮度目标，但读回尚未确认", transport: after.transport)
+                maximum: maximum, detail: "已发送亮度目标，但读回尚未确认", transport: after.transport,
+                unconfirmedTarget: target)
         }
         return after
+    }
+
+    private func confirmationTolerance(_ handle: OpaquePointer, maximum: UInt16) -> Int {
+        fc_display_is_native(handle) != 0 ? 1 : max(1, Int(maximum) / 100)
     }
 
     private func recentBaseline(displayID: UInt32, candidate: BrightnessReading?) -> BrightnessReading? {

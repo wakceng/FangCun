@@ -16,7 +16,7 @@ struct FanControlSettingsView: View {
         return lower <= upper ? lower...upper : nil
     }
     private var validDraft: Bool {
-        draftRPM.isFinite && draftRPM.rounded() == draftRPM && range?.contains(draftRPM) == true
+        draftRPM.isFinite && draftRPM > 0 && draftRPM.rounded() == draftRPM && range?.contains(draftRPM) == true
     }
     private var statusTitle: String {
         if service.status == .unconfirmed { return "状态待确认" }
@@ -65,6 +65,7 @@ struct FanControlSettingsView: View {
                     .font(.system(size: 14, weight: .semibold))
                 Text(service.message).font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
                 if service.sessionActive {
                     if let range {
                         HStack(spacing: 8) {
@@ -95,6 +96,10 @@ struct FanControlSettingsView: View {
                         }.controlSize(.small).padding(.top, 3)
                         Text("双风扇使用共同支持的范围；目标转速与实际转速可能暂时不同。")
                             .font(.system(size: 10)).foregroundStyle(.secondary)
+                        if range.lowerBound == 0 {
+                            Text("手动目标需大于 0 RPM；自动停转请使用“恢复系统自动”。")
+                                .font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
                     } else {
                         Button("恢复系统自动") { Task { _ = await service.restoreAutomatic() } }
                             .disabled(service.isBusy).controlSize(.small)

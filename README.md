@@ -112,6 +112,8 @@ bash scripts/dev.sh
 
 普通步进为 **1/16**，微调为 **1/64**，作用于鼠标所在的可控显示器，最终百分比受硬件精度影响。亮度浮层在硬件读回后显示确认百分比，不显示转圈或“正在调整”，不使用软件遮罩代替硬件亮度。
 
+内屏背光的写入与动画读回可能不同步。程序会有限次数自动追踪读回，并合并快速连按的最新目标；旧操作的迟到结果不会清除新按键。仍未确认时保留真实错误，不把写入返回成功当作亮度已确认。
+
 启用 F14 / F15 模式时不创建原生媒体键事件拦截。原生模式的监听停用或权限失效后不会自动反复重建，需主动重新检查。
 
 ## 手动风扇控制
@@ -134,6 +136,12 @@ bash scripts/check-core.sh
 
 # 风扇协议、范围校验、回滚与保护进程模拟
 bash scripts/check-fans.sh
+
+# 原生背光异步读回、快速连按与取消（独立模拟程序）
+bash scripts/check-brightness-readback.sh
+
+# 发布签名与公证响应处理（命令替身，不访问真实服务）
+bash scripts/check-distribution.sh
 
 # 原生媒体键解析与停用状态
 bash scripts/check-media-keys.sh
@@ -171,6 +179,8 @@ bash scripts/package-dmg.sh
 输出为 `dist/FangCun-0.1.0-dev-arm64.dmg` 及 SHA-256 文件。DMG 用于分发预览，本机开发直接运行即可。
 
 默认产物使用本地 ad-hoc 签名，**尚未公证**，不代表已通过其他 Mac 的 Gatekeeper、安装和硬件验收。正式发布需要 Developer ID 签名、公证及更广泛的系统和设备测试。使用证书构建时可指定 `FANGCUN_SIGN_IDENTITY`；脚本不会把已有证书签名降级为 ad-hoc 签名。
+
+需要解决其他 Mac 上“无法验证开发者”的拦截时，按[签名与公证说明](docs/distribution.md)配置自己的 Developer ID Application 证书和公证凭证，再显式选择 `developer-id` 发布流程。该流程只在主动执行时构建并向 Apple 提交；仅补齐脚本不代表产物已经获得公证。
 
 ## 工程结构
 

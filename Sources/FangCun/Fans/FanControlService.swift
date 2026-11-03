@@ -231,7 +231,7 @@ final class FanControlService {
             try FanSafety.validate(targetRPM: rpm, ranges: readings.map { .init(minimum: $0.minimumRPM, maximum: $0.maximumRPM) })
             guard rpm > 0, rpm.rounded() == rpm else { throw FanSafety.ValidationError.invalidTarget }
         } catch {
-            message = "请输入所有风扇共同支持范围内的整数 RPM。"
+            message = "请输入所有风扇共同支持范围内、大于 0 的整数 RPM。"
             onChange?()
             return
         }

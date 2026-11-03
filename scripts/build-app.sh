@@ -1,12 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 source "$(dirname "$0")/toolchain.sh"
+source "$FANGCUN_ROOT/scripts/signing.sh"
 CONFIGURATION="${CONFIGURATION:-release}"
 if [[ "$CONFIGURATION" != release && "$CONFIGURATION" != debug ]]; then
     echo 'CONFIGURATION must be release or debug.' >&2
     exit 2
 fi
-SIGN_IDENTITY="${FANGCUN_SIGN_IDENTITY:--}"
+fangcun_prepare_signing "$CONFIGURATION"
 INSTALLED_APP=/Applications/FangCun.app
 if [[ -d "$INSTALLED_APP" && "$SIGN_IDENTITY" == - ]]; then
     INSTALLED_BUNDLE_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$INSTALLED_APP/Contents/Info.plist" 2>/dev/null || true)"
@@ -47,15 +48,18 @@ for FANGCUN_LICENSE_RESOURCE in LICENSE THIRD_PARTY_NOTICES.md; do
     COPYFILE_DISABLE=1 cp "$FANGCUN_ROOT/$FANGCUN_LICENSE_RESOURCE" "$APP/Contents/Resources/$FANGCUN_LICENSE_RESOURCE"
 done
 /usr/libexec/PlistBuddy -c 'Set :CFBundleExecutable FangCun' "$APP/Contents/Info.plist"
-codesign --force --sign "$SIGN_IDENTITY" --identifier app.fangcun.mac.fan-helper "$APP/Contents/Library/HelperTools/FangCunFanHelper"
+codesign "${FANGCUN_CODESIGN_OPTIONS[@]}" --identifier app.fangcun.mac.fan-helper "$APP/Contents/Library/HelperTools/FangCunFanHelper"
 FANGCUN_HELPER_HASH="$(codesign -d --verbose=4 "$APP/Contents/Library/HelperTools/FangCunFanHelper" 2>&1 | sed -n 's/^CDHash=//p')"
 if [[ ! "$FANGCUN_HELPER_HASH" =~ ^[[:xdigit:]]{40}$ ]]; then
     echo 'Cannot verify the bundled fan helper code hash.' >&2
     exit 1
 fi
 /usr/libexec/PlistBuddy -c "Add :FangCunFanHelperCDHash string $FANGCUN_HELPER_HASH" "$APP/Contents/Info.plist"
-codesign --force --sign "$SIGN_IDENTITY" "$APP"
+codesign "${FANGCUN_CODESIGN_OPTIONS[@]}" "$APP"
 codesign --verify --strict "$APP"
+if [[ "$FANGCUN_DISTRIBUTION" == developer-id ]]; then
+    fangcun_verify_distribution_app "$APP"
+fi
 mkdir -p "$FANGCUN_ROOT/build"
 APP_PATH_FILE="$FANGCUN_ROOT/build/app-path.txt"
 if [[ "${FANGCUN_BUILD_STAGE_ONLY:-0}" == 1 ]]; then

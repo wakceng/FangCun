@@ -300,6 +300,11 @@ static double fan_monotonic_seconds(void) {
     return now.tv_sec + now.tv_nsec / 1e9;
 }
 
+static void fan_pause(double seconds, double deadline) {
+    double remaining = deadline - fan_monotonic_seconds();
+    if (remaining > 0) usleep((useconds_t)ceil(fmin(seconds, remaining) * 1000000));
+}
+
 static void capture_fan_failure(uint32_t connection, unsigned index, const FC_FanKeys *keys,
                                 int phase, int32_t status, double requested) {
     fan_diagnostic = (FC_FanDiagnostic){ .phase = phase, .fan_index = (int32_t)index,
@@ -332,97 +337,63 @@ static int32_t wait_manual_state(uint32_t connection, const FC_FanKeys *keys, do
     for (unsigned observation = 0; observation < 6 && fan_monotonic_seconds() < deadline; observation++) {
         status = read_manual_state(connection, keys, requested, phase);
         if (!status) return 0;
-        if (observation < 5) usleep(100000);
+        if (observation < 5) fan_pause(0.1, deadline);
     }
     return status;
 }
 
-static int32_t confirm_safe_existing_target(uint32_t connection, const FC_FanKeys *keys,
-                                            double minimum, double maximum) {
-    double target;
-    int32_t status = read_scalar(connection, keys->target_key, &target, NULL);
-    if (status) return status;
-    return target > 0 && target >= minimum && target <= maximum ? 0 : FC_SMC_VERIFY_FAILED;
+static int32_t apply_manual_target(uint32_t connection, const FC_FanKeys *keys, double rpm,
+                                    double minimum, double maximum, double deadline, int *phase) {
+    *phase = FC_FAN_PHASE_INITIAL_TARGET;
+    if (!isfinite(rpm) || rpm <= 0 || rpm < minimum || rpm > maximum) return FC_SMC_INVALID_ARGUMENT;
+    if (fan_monotonic_seconds() >= deadline) return FC_SMC_VERIFY_FAILED;
+    // Some MacBooks report an automatic target of zero and accept Tg only
+    // after Md=1. Requiring an automatic-mode preload prevents those machines
+    // from ever reaching manual control. Send the validated positive target
+    // immediately after mode, with no sleep or read between the two writes.
+    *phase = FC_FAN_PHASE_DIRECT_MODE;
+    int32_t mode_status = write_byte(connection, keys->mode_key, 1);
+    *phase = FC_FAN_PHASE_TARGET;
+    int32_t target_status = write_target(connection, keys, rpm);
+    int32_t status;
+    if (mode_status || target_status) {
+        // Certain firmware reports a write error after applying its value.
+        // Readback may prove success; otherwise return immediately to rollback
+        // rather than waiting in a possibly manual, unconfirmed target state.
+        status = read_manual_state(connection, keys, rpm, phase);
+        if (status) return target_status ? target_status : mode_status;
+    } else {
+        status = wait_manual_state(connection, keys, rpm, deadline, phase);
+        if (status) return status;
+    }
+    if (fan_monotonic_seconds() + 0.1 >= deadline) return FC_SMC_VERIFY_FAILED;
+    usleep(100000);
+    return read_manual_state(connection, keys, rpm, phase);
 }
 
-static int32_t enable_fan_mode(uint32_t connection, const FC_FanKeys *keys, double rpm,
-                               double minimum, double maximum, double deadline, int *phase) {
-    // A write returning success can still be ignored or overwritten by the
-    // system controller. Read back both mode and target, including a settling
-    // interval, before accepting the direct path used by newer firmware.
-    *phase = FC_FAN_PHASE_INITIAL_TARGET;
-    if (fan_monotonic_seconds() >= deadline) return FC_SMC_VERIFY_FAILED;
-    int32_t prime_status = write_target(connection, keys, rpm);
-    int32_t status = confirm_safe_existing_target(connection, keys, minimum, maximum);
-    // An ignored/failed prewrite must not enter forced mode with zero or an
-    // unknown/out-of-range residual target. A verified existing in-range target
-    // is a safe handover baseline while the requested value is being applied.
-    if (status) return prime_status ? prime_status : status;
-    *phase = FC_FAN_PHASE_DIRECT_MODE;
-    status = write_byte(connection, keys->mode_key, 1);
-    if (!status) {
-        status = write_target(connection, keys, rpm);
-        *phase = FC_FAN_PHASE_TARGET;
-        if (!status) {
-            status = wait_manual_state(connection, keys, rpm, deadline, phase);
-            if (!status) {
-                usleep(100000);
-                status = read_manual_state(connection, keys, rpm, phase);
-                if (!status) return 0;
-            }
-        }
-    }
-
-    // Older Apple Silicon firmware exposes Ftst. Falling back depends on
-    // actual readback, not just the transport result of the first mode write.
+static int32_t acquire_fan_override(uint32_t connection, double deadline, int *phase) {
+    // Ftst affects the whole machine. The caller must first restore and verify
+    // every fan as automatic, since the handover may reset their target keys.
+    *phase = FC_FAN_PHASE_OVERRIDE;
     double forced = 0;
-    int32_t override_status = read_scalar(connection, "Ftst", &forced, NULL);
-    if (override_status != 0 && override_status != FC_SMC_KEY_NOT_FOUND) {
-        *phase = FC_FAN_PHASE_OVERRIDE;
-        return override_status;
-    }
-    if (!override_status) {
-        *phase = FC_FAN_PHASE_OVERRIDE;
-        if (forced != 0 && forced != 1) return FC_SMC_INVALID_RESPONSE;
-        if (forced == 0) {
-            for (unsigned attempt = 0; attempt < 10 && fan_monotonic_seconds() < deadline; attempt++) {
-                status = write_byte(connection, "Ftst", 1);
-                if (!status) {
-                    status = read_scalar(connection, "Ftst", &forced, NULL);
-                    if (!status && forced == 1) break;
-                    if (!status) status = FC_SMC_VERIFY_FAILED;
-                }
-                if (attempt < 9) usleep(50000);
-            }
-            if (status || forced != 1) return status ? status : FC_SMC_VERIFY_FAILED;
-            // thermalmonitord needs a bounded handover after the override.
-            if (fan_monotonic_seconds() + 0.5 >= deadline) return FC_SMC_VERIFY_FAILED;
-            usleep(500000);
-        }
-    }
-    *phase = FC_FAN_PHASE_MODE_HANDOVER;
-    for (unsigned attempt = 0; attempt < 30 && fan_monotonic_seconds() < deadline; attempt++) {
-        *phase = FC_FAN_PHASE_INITIAL_TARGET;
-        prime_status = write_target(connection, keys, rpm);
-        status = confirm_safe_existing_target(connection, keys, minimum, maximum);
-        if (status) return prime_status ? prime_status : status;
-        status = write_byte(connection, keys->mode_key, 1);
-        *phase = FC_FAN_PHASE_MODE_HANDOVER;
-        if (!status) {
-            status = write_target(connection, keys, rpm);
-            *phase = FC_FAN_PHASE_TARGET;
+    int32_t status = read_scalar(connection, "Ftst", &forced, NULL);
+    if (status) return status;
+    if (forced != 0 && forced != 1) return FC_SMC_INVALID_RESPONSE;
+    if (forced == 0) {
+        for (unsigned attempt = 0; attempt < 10 && fan_monotonic_seconds() < deadline; attempt++) {
+            status = write_byte(connection, "Ftst", 1);
             if (!status) {
-                status = wait_manual_state(connection, keys, rpm, deadline, phase);
-                if (!status) {
-                    usleep(100000);
-                    status = read_manual_state(connection, keys, rpm, phase);
-                    if (!status) return 0;
-                }
+                status = read_scalar(connection, "Ftst", &forced, NULL);
+                if (!status && forced == 1) break;
+                if (!status) status = FC_SMC_VERIFY_FAILED;
             }
+            if (attempt < 9) fan_pause(0.05, deadline);
         }
-        if (attempt < 29) usleep(100000);
+        if (status || forced != 1) return status ? status : FC_SMC_VERIFY_FAILED;
+        if (fan_monotonic_seconds() + 0.5 >= deadline) return FC_SMC_VERIFY_FAILED;
+        usleep(500000);
     }
-    return status ? status : FC_SMC_VERIFY_FAILED;
+    return 0;
 }
 
 int32_t fc_smc_fans_manual(uint32_t connection, double rpm, FC_FanSnapshot *snapshot) {
@@ -446,18 +417,59 @@ int32_t fc_smc_fans_manual(uint32_t connection, double rpm, FC_FanSnapshot *snap
         if (keys[i].target_info.data_type == FC_FOURCC('f','p','e','2') && rpm > 16383.75)
             return FC_SMC_INVALID_ARGUMENT;
     }
-    // Keep the entire setting sequence shorter than the independent watchdog's
-    // lease. A blocked hardware IPC is still handled by that separate process.
+    // Share one budget for control waits across all fans; rollback has its own
+    // bounded restoration. A blocked IPC is handled by the separate watchdog.
     double deadline = fan_monotonic_seconds() + 8;
+    unsigned failed_index = 0;
+    int phase = FC_FAN_PHASE_DIRECT_MODE;
     for (unsigned i = 0; i < before.count; i++) {
-        int phase = FC_FAN_PHASE_DIRECT_MODE;
-        status = enable_fan_mode(connection, &keys[i], rpm, before.fans[i].minimum_rpm,
-                                 before.fans[i].maximum_rpm, deadline, &phase);
-        if (status) {
-            capture_fan_failure(connection, i, &keys[i], phase, status, rpm);
-            goto rollback;
-        }
+        failed_index = i;
+        status = apply_manual_target(connection, &keys[i], rpm, before.fans[i].minimum_rpm,
+                                     before.fans[i].maximum_rpm, deadline, &phase);
+        if (status) goto handover;
     }
+    goto verify;
+
+handover: {
+    // A MacBook in system mode may reject Md until Ftst yields control. An
+    // automatic Tg=0 is not a reason to abort before trying this handover.
+    double forced;
+    int32_t override_status = read_scalar(connection, "Ftst", &forced, NULL);
+    if (override_status == FC_SMC_KEY_NOT_FOUND) goto failure;
+    if (override_status || (forced != 0 && forced != 1)) {
+        phase = FC_FAN_PHASE_OVERRIDE;
+        status = override_status ? override_status : FC_SMC_INVALID_RESPONSE;
+        goto failure;
+    }
+    phase = FC_FAN_PHASE_MODE_HANDOVER;
+    status = fc_smc_fans_restore(connection, snapshot);
+    if (status) goto failure;
+    status = acquire_fan_override(connection, deadline, &phase);
+    if (status) goto failure;
+
+    // thermalmonitord may need several seconds to yield mode control. Retry
+    // only a still-locked mode, under one shared deadline; an unconfirmed target
+    // after entering manual instead rolls all fans back immediately.
+    for (unsigned i = 0; i < before.count; i++) {
+        failed_index = i;
+        int applied = 0;
+        for (unsigned attempt = 0; attempt < 80 && fan_monotonic_seconds() < deadline; attempt++) {
+            status = apply_manual_target(connection, &keys[i], rpm, before.fans[i].minimum_rpm,
+                                         before.fans[i].maximum_rpm, deadline, &phase);
+            if (!status) { applied = 1; break; }
+            if (phase == FC_FAN_PHASE_VERIFY_TARGET) goto failure;
+            double mode;
+            // A failed mode read is not proof that firmware is still locked.
+            // Retry only confirmed automatic/system state; unknown state or
+            // manual without a confirmed target must restore immediately.
+            int32_t mode_status = read_scalar(connection, keys[i].mode_key, &mode, NULL);
+            if (mode_status || (mode != 0 && mode != 3)) goto failure;
+            if (fan_monotonic_seconds() < deadline) fan_pause(0.1, deadline);
+        }
+        if (!applied) goto failure;
+    }
+}
+verify:
     status = fc_smc_fans_probe(connection, snapshot);
     if (status) {
         capture_fan_failure(connection, 0, &keys[0], FC_FAN_PHASE_VERIFY_MODE, status, rpm);
@@ -478,6 +490,10 @@ int32_t fc_smc_fans_manual(uint32_t connection, double rpm, FC_FanSnapshot *snap
     }
     fan_diagnostic = (FC_FanDiagnostic){0};
     return 0;
+failure:
+    capture_fan_failure(connection, failed_index, &keys[failed_index], phase,
+                        status ? status : FC_SMC_VERIFY_FAILED, rpm);
+    if (!status) status = FC_SMC_VERIFY_FAILED;
 rollback:
     // Preserve the original failed readback even though rollback changes it.
     (void)fc_smc_fans_restore(connection, snapshot);

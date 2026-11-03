@@ -14,9 +14,13 @@ public struct BrightnessReading: Codable, Sendable {
     public let transport: String
     public let timestamp: Date
     public let errorCode: Int32?
+    /// A transport accepted this raw target, but hardware readback has not
+    /// confirmed it yet. This is never a confirmed brightness value.
+    public let unconfirmedTarget: UInt16?
 
     public init(displayID: UInt32, status: BrightnessStatus, current: UInt16? = nil,
-                maximum: UInt16? = nil, detail: String, transport: String = "", timestamp: Date = Date(), errorCode: Int32? = nil) {
+                maximum: UInt16? = nil, detail: String, transport: String = "", timestamp: Date = Date(), errorCode: Int32? = nil,
+                unconfirmedTarget: UInt16? = nil) {
         self.displayID = displayID
         self.status = status
         self.current = current
@@ -25,6 +29,7 @@ public struct BrightnessReading: Codable, Sendable {
         self.transport = transport
         self.timestamp = timestamp
         self.errorCode = errorCode
+        self.unconfirmedTarget = unconfirmedTarget
     }
 
     public var normalized: Double? {
