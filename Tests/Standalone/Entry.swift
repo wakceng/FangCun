@@ -75,8 +75,8 @@ private func testFanSafetyAndMonitoring() throws -> Int {
 struct CoreChecks {
     static func main() {
         do {
-            let count = try testWindowLayouts() + testFanSafetyAndMonitoring() + testBrightnessModels() + testBrightnessSteps() + testBrightnessCarry() + testDesktopCycle() + testTemperatureHistory()
-            print("Core checks passed (\(count) assertions): window layouts, all 19 bindings, desktop cycling, fan range validation, SMC decoding, temperature history, brightness ranges/steps and stale/unknown data.")
+            let count = try testWindowLayouts() + testScreenWorkAreas() + testFanSafetyAndMonitoring() + testBrightnessModels() + testBrightnessSteps() + testBrightnessCarry() + testDesktopCycle() + testTemperatureHistory()
+            print("Core checks passed (\(count) assertions): window layouts, auto-hidden Dock work areas, all 19 bindings, desktop cycling, fan range validation, SMC decoding, temperature history, brightness ranges/steps and stale/unknown data.")
         } catch {
             fputs("Core checks FAILED: \(error)\n", stderr)
             exit(1)

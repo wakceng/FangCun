@@ -57,7 +57,11 @@ final class WindowManager {
             CGRect(x: frame.minX, y: desktopTop - frame.maxY, width: frame.width, height: frame.height)
         }
         let fullFrames = screens.map { axFrame($0.frame) }
-        let visibleFrames = screens.map { axFrame($0.visibleFrame) }
+        let dock = dockLayoutPreferences()
+        let visibleFrames = screens.map {
+            axFrame(ScreenWorkArea.frame(screenFrame: $0.frame, visibleFrame: $0.visibleFrame,
+                                         dockAutoHides: dock.autoHides, dockEdge: dock.edge))
+        }
         guard let current = WindowLayout.screenIndex(for: original, screens: fullFrames) else {
             throw WindowManagerError.noDisplay
         }
@@ -87,6 +91,20 @@ final class WindowManager {
         if action != .restore { saveOriginal(original, window: window, pid: application.processIdentifier) }
         try apply(target, to: window)
         if action == .restore { originals.removeAll { CFEqual($0.window, window) } }
+    }
+
+    private func dockLayoutPreferences() -> (autoHides: Bool, edge: ScreenWorkArea.DockEdge?) {
+        let domain = "com.apple.dock" as CFString
+        // Refresh cross-process preferences on each action, so toggling Dock
+        // auto-hide or moving it to another edge takes effect without restart.
+        // FangCun never sets keys in this domain; this only refreshes our reads.
+        guard CFPreferencesAppSynchronize(domain),
+              CFPreferencesCopyAppValue("autohide" as CFString, domain) as? Bool == true else {
+            return (false, nil)
+        }
+        let orientation = CFPreferencesCopyAppValue("orientation" as CFString, domain)
+        guard orientation == nil || orientation is String else { return (false, nil) }
+        return (true, ScreenWorkArea.DockEdge(preference: orientation as? String))
     }
 
     private func saveOriginal(_ frame: CGRect, window: AXUIElement, pid: pid_t) {
