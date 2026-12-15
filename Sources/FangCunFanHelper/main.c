@@ -38,6 +38,8 @@ static pid_t parent_pid;
 static struct proc_bsdinfo parent_identity;
 static int owned_manual;
 static double manual_target;
+static double manual_deadline;
+static int countdown_expired;
 static int restore_failed;
 static int sleeping;
 static _Atomic io_connect_t power_port;
@@ -225,10 +227,43 @@ static int restore_owned(void) {
     int status = restore_hardware(smc);
     if (!status) {
         owned_manual = 0;
+        manual_deadline = 0;
         restore_failed = 0;
         if (!send_watchdog(WATCH_DISARM, 1)) return FC_SMC_VERIFY_FAILED;
     } else restore_failed = 1;
     return status;
+}
+
+// Only the controller's hardware-locked paths access this deadline. Heartbeats
+// never renew it, and the application does not have to stay responsive to expire.
+static void start_countdown(unsigned seconds) {
+    manual_deadline = seconds ? monotonic_seconds() + seconds : 0;
+    countdown_expired = 0;
+}
+
+static int restore_expired_countdown(void) {
+    if (!owned_manual || !manual_deadline || monotonic_seconds() < manual_deadline) return 0;
+    countdown_expired = 1;
+    return restore_owned();
+}
+
+static int parse_manual_request(const char *command, long *rpm, unsigned *seconds) {
+    if (strncmp(command, "set ", 4) || command[4] < '0' || command[4] > '9') return 0;
+    char *tail = NULL;
+    errno = 0;
+    long target = strtol(command + 4, &tail, 10);
+    if (errno || target <= 0 || target > 40000) return 0;
+    unsigned duration = 0;
+    if (*tail) {
+        if (*tail != ' ' || tail[1] < '0' || tail[1] > '9') return 0;
+        errno = 0;
+        long value = strtol(tail + 1, &tail, 10);
+        if (errno || value < 1 || value > 86400) return 0;
+        duration = (unsigned)value;
+    }
+    if (*tail) return 0;
+    *rpm = target; *seconds = duration;
+    return 1;
 }
 
 static void power_callback(void *context, io_service_t service, natural_t type, void *argument) {
@@ -272,7 +307,9 @@ static void print_reply(int status, const FC_FanSnapshot *snapshot) {
                 i ? "," : "", i, fan->minimum_rpm, fan->maximum_rpm, fan->actual_rpm, fan->target_rpm, fan->mode);
         }
     }
-    printf("]");
+    printf("],\"countdownExpired\":%s,\"remainingSeconds\":", countdown_expired ? "true" : "false");
+    if (owned_manual && manual_deadline) printf("%.3f", fmax(0, manual_deadline - monotonic_seconds()));
+    else printf("null");
     if (status) {
         FC_FanDiagnostic diagnostic = fc_smc_fans_last_diagnostic();
         if (diagnostic.phase != FC_FAN_PHASE_NONE) {
@@ -362,6 +399,10 @@ int main(int argc, const char *argv[]) {
     size_t used = 0;
     for (;;) {
         if (!parent_matches()) break;
+        pthread_mutex_lock(&hardware_lock);
+        int expiry_status = restore_expired_countdown();
+        pthread_mutex_unlock(&hardware_lock);
+        if (expiry_status) break; // EOF also hands unconfirmed recovery to watchdog.
         int child_status = 0;
         if (waitpid(watchdog_pid, &child_status, WNOHANG) == watchdog_pid) break;
         if (!send_watchdog(WATCH_PING, 0)) break;
@@ -390,7 +431,10 @@ int main(int argc, const char *argv[]) {
         memset(&snapshot, 0, sizeof(snapshot));
         int status = FC_SMC_INVALID_ARGUMENT;
         pthread_mutex_lock(&hardware_lock);
-        if (!strcmp(command, "probe") || !strcmp(command, "heartbeat")) {
+        status = restore_expired_countdown();
+        if (status) {
+            // Do not accept a fresh manual command after failed expiry recovery.
+        } else if (!strcmp(command, "probe") || !strcmp(command, "heartbeat") || !strcmp(command, "cancel-timer")) {
             status = fc_smc_fans_probe(smc, &snapshot);
             if (!status && owned_manual) {
                 for (unsigned i = 0; i < snapshot.count; i++) {
@@ -402,13 +446,14 @@ int main(int argc, const char *argv[]) {
                 }
             }
             if (status && owned_manual) (void)restore_owned();
+            if (!status && !strcmp(command, "cancel-timer") && owned_manual) start_countdown(0);
         } else if (!strcmp(command, "auto")) {
             status = restore_owned();
             if (!status) status = fc_smc_fans_probe(smc, &snapshot);
         } else if (!strncmp(command, "set ", 4)) {
-            char *tail;
-            long rpm = strtol(command + 4, &tail, 10);
-            if (*tail == 0 && rpm >= 0 && rpm <= 40000 && !sleeping && !restore_failed) {
+            long rpm = 0; unsigned seconds = 0;
+            status = FC_SMC_INVALID_ARGUMENT;
+            if (parse_manual_request(command, &rpm, &seconds) && !sleeping && !restore_failed) {
                 status = fc_smc_fans_probe(smc, &snapshot);
                 if (!status && !owned_manual) {
                     for (unsigned i = 0; i < snapshot.count; i++) {
@@ -420,9 +465,14 @@ int main(int argc, const char *argv[]) {
                     owned_manual = 1; // armed before any hardware-changing call
                     status = fc_smc_fans_manual(smc, (double)rpm, &snapshot);
                     if (status) (void)restore_owned();
-                    else manual_target = (double)rpm;
+                    else {
+                        manual_target = (double)rpm;
+                        start_countdown(seconds); // Begin only after successful hardware readback.
+                    }
                 }
             }
+        } else {
+            status = FC_SMC_INVALID_ARGUMENT;
         }
         print_reply(status, status ? NULL : &snapshot);
         last_client = monotonic_seconds();

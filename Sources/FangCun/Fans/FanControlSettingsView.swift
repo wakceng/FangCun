@@ -8,6 +8,12 @@ struct FanControlSettingsView: View {
     let service: FanControlService
     let snapshot: MonitoringSnapshot?
     @State private var draftRPM = 0.0
+    @State private var useCountdown = false
+    @State private var countdownPreset = 15
+    @State private var customMinutes = 15
+
+    private var countdownMinutes: Int { countdownPreset == 0 ? customMinutes : countdownPreset }
+    private var validCountdown: Bool { !useCountdown || (1...1440).contains(countdownMinutes) }
 
     private var range: ClosedRange<Double>? {
         guard let supported = service.commonRange else { return nil }
@@ -86,10 +92,50 @@ struct FanControlSettingsView: View {
                             Spacer()
                             Text("\(Int(range.upperBound.rounded())) RPM")
                         }.font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                        Divider().padding(.vertical, 2)
+                        Toggle("倒计时后恢复系统自动", isOn: $useCountdown)
+                            .font(.system(size: 12)).disabled(service.isBusy)
+                        if useCountdown {
+                            HStack(spacing: 8) {
+                                Text("持续时间").font(.system(size: 12))
+                                Spacer()
+                                Picker("持续时间", selection: $countdownPreset) {
+                                    ForEach([5, 15, 30, 60, 120], id: \.self) { minutes in
+                                        Text(minutes < 60 ? "\(minutes) 分钟" : "\(minutes / 60) 小时").tag(minutes)
+                                    }
+                                    Text("自定…").tag(0)
+                                }.labelsHidden().frame(width: 125)
+                                if countdownPreset == 0 {
+                                    TextField("分钟", value: $customMinutes, format: .number.grouping(.never))
+                                        .textFieldStyle(.roundedBorder).multilineTextAlignment(.trailing)
+                                        .frame(width: 66).monospacedDigit()
+                                    Text("分钟").font(.system(size: 11)).foregroundStyle(.secondary)
+                                }
+                            }.disabled(service.isBusy)
+                            Text(validCountdown ? "点击应用后开始计时；再次应用会重新计时。" : "请输入 1–1440 分钟。")
+                                .font(.system(size: 10)).foregroundStyle(validCountdown ? Color.secondary : Color.orange)
+                        }
+                        if let countdown = service.countdown {
+                            TimelineView(.periodic(from: .now, by: 1)) { _ in
+                                let uptime = ProcessInfo.processInfo.systemUptime
+                                HStack {
+                                    Label("恢复自动倒计时", systemImage: "timer").font(.system(size: 11))
+                                    Spacer()
+                                    Text(countdown.remainingSeconds(at: uptime) > 0 ? countdown.label(at: uptime) : "正在确认自动状态…")
+                                        .font(.system(size: 17, weight: .medium, design: .rounded)).monospacedDigit()
+                                    Button("取消倒计时") { Task { await service.cancelCountdown() } }
+                                        .controlSize(.small).disabled(!service.canApply)
+                                }
+                            }.padding(10)
+                                .background(Color.accentColor.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                        }
                         HStack(spacing: 10) {
-                            Button("应用转速") { Task { await service.apply(rpm: draftRPM) } }
+                            Button(useCountdown ? "应用并开始倒计时" : "应用转速") {
+                                let seconds = useCountdown && validCountdown ? countdownMinutes * 60 : nil
+                                Task { await service.apply(rpm: draftRPM, countdownSeconds: seconds) }
+                            }
                                 .buttonStyle(.borderedProminent)
-                                .disabled(!service.canApply || !validDraft)
+                                .disabled(!service.canApply || !validDraft || !validCountdown)
                             Button("恢复系统自动") { Task { _ = await service.restoreAutomatic() } }
                                 .disabled(service.isBusy)
                             Spacer()
@@ -111,11 +157,14 @@ struct FanControlSettingsView: View {
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }
             }
-            Text("手动模式持续到你恢复自动。退出方寸、休眠或控制进程失联时请求恢复系统自动；重新启动不恢复上次的手动目标。")
+            Text("可设倒计时，到时恢复系统自动。关闭设置窗口不影响计时；退出方寸、休眠或控制进程失联时请求恢复自动，重新启动不恢复手动目标或倒计时。")
                 .font(.system(size: 11)).foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .onAppear { synchronizeDraft() }
+        .onAppear {
+            synchronizeDraft()
+            if service.countdown != nil { useCountdown = true }
+        }
         .onChange(of: range) { _, _ in synchronizeDraft() }
         .onChange(of: service.targetRPM) { _, _ in synchronizeDraft() }
     }

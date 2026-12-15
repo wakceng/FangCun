@@ -96,6 +96,15 @@ final class AppModel {
         }
     }
 
+    var forceMaximizeEnabled: Bool {
+        didSet {
+            guard forceMaximizeEnabled != oldValue else { return }
+            windows.cancelPendingMaximize()
+            defaults.set(forceMaximizeEnabled, forKey: "forceMaximizeEnabled")
+            onChange?()
+        }
+    }
+
     var accessibilityGranted: Bool { accessibilityReport?.canControlWindows == true }
 
     init(preview: Bool = false) {
@@ -105,9 +114,10 @@ final class AppModel {
         defaults = preview ? UserDefaults(suiteName: "app.fangcun.mac.preview")! : .standard
         defaults.register(defaults: ["monitoringEnabled": true, "windowManagementEnabled": true,
             "menuBarDisplayMode": MenuBarDisplayMode.combined.rawValue, "brightnessEnabled": false,
-            "brightnessFunctionKeysEnabled": false])
+            "brightnessFunctionKeysEnabled": false, "forceMaximizeEnabled": false])
         monitoringEnabled = defaults.bool(forKey: "monitoringEnabled")
         windowManagementEnabled = defaults.bool(forKey: "windowManagementEnabled")
+        forceMaximizeEnabled = defaults.bool(forKey: "forceMaximizeEnabled")
         brightnessEnabled = defaults.bool(forKey: "brightnessEnabled")
         brightnessFunctionKeysEnabled = defaults.bool(forKey: "brightnessFunctionKeysEnabled")
         menuBarDisplayMode = MenuBarDisplayMode(rawValue: defaults.string(forKey: "menuBarDisplayMode") ?? "") ?? .combined
@@ -144,6 +154,13 @@ final class AppModel {
             self.brightness.adjust(displayID: id, delta: delta)
         }
         desktopKeys.onMove = { [weak self] in self?.moveWindow(to: $0) }
+        windows.onMaximizeFailure = { [weak self] error in
+            guard let self else { return }
+            self.lastActionMessage = error.localizedDescription
+            self.lastActionSucceeded = false
+            self.onWindowFeedback?(error.localizedDescription, false)
+            self.onChange?()
+        }
     }
 
     func start() {
@@ -167,6 +184,8 @@ final class AppModel {
                 self?.hotKeys.stop()
                 self?.desktopKeys.stop()
                 self?.desktopMoveTask?.cancel()
+                self?.desktopMover.releaseDrag()
+                self?.windows.cancelPendingMaximize()
                 self?.brightness.setSleeping(true)
                 self?.onChange?()
             }
@@ -193,6 +212,7 @@ final class AppModel {
     func stop() {
         guard started else { return }
         started = false
+        windows.cancelPendingMaximize()
         permissionCheckTask?.cancel()
         permissionCheckTask = nil
         permissionCheckWantsFeedback = false
@@ -203,6 +223,7 @@ final class AppModel {
         hotKeys.stop()
         desktopKeys.stop()
         desktopMoveTask?.cancel()
+        desktopMover.releaseDrag()
         displays.stop()
         brightnessKeys.stop()
         brightnessFunctionKeys.stop()
@@ -308,7 +329,7 @@ final class AppModel {
     func perform(_ action: WindowAction, applicationPID: pid_t? = nil) -> Bool {
         guard windowManagementEnabled, !preview else { return false }
         do {
-            try windows.execute(action, applicationPID: applicationPID)
+            try windows.execute(action, applicationPID: applicationPID, forceMaximize: forceMaximizeEnabled)
             lastActionMessage = nil
             lastActionSucceeded = true
         } catch {
@@ -320,17 +341,19 @@ final class AppModel {
         return lastActionSucceeded == true
     }
 
-    private func moveWindow(to direction: DesktopDirection) {
+    func moveWindow(to direction: DesktopDirection, applicationPID: pid_t? = nil) {
         guard windowManagementEnabled, !preview, desktopMoveTask == nil else { return }
+        windows.cancelPendingMaximize()
         desktopMoveTask = Task { [weak self] in
             guard let self else { return }
             defer { self.desktopMoveTask = nil }
             do {
                 try Task.checkCancellation()
-                let result = try await self.desktopMover.moveFocusedWindow(direction: direction)
+                let result = try await self.desktopMover.moveFocusedWindow(direction: direction,
+                                                                           applicationPID: applicationPID)
                 guard !Task.isCancelled else { return }
                 self.lastActionMessage = result.message
-                self.lastActionSucceeded = result.outcome != .unconfirmed
+                self.lastActionSucceeded = result.outcome == .moved || result.outcome == .onlyDesktop
             } catch {
                 guard !Task.isCancelled else { return }
                 self.lastActionMessage = error.localizedDescription
@@ -346,9 +369,11 @@ final class AppModel {
     }
 
     private func configureHotKeys() {
+        windows.cancelPendingMaximize()
         hotKeys.stop()
         desktopKeys.stop()
         desktopMoveTask?.cancel()
+        desktopMover.releaseDrag()
         registeredShortcutCount = 0
         registeredDesktopShortcutCount = 0
         windowIssues = []

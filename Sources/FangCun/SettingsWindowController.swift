@@ -346,6 +346,17 @@ private struct SettingsRootView: View {
                     }
                 }.toggleStyle(SettingsSwitchStyle())
                 Divider().padding(.vertical, 2)
+                Toggle(isOn: Binding(get: { state.model.forceMaximizeEnabled }, set: { state.model.forceMaximizeEnabled = $0; state.refresh() })) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("强制最大化").fontWeight(.medium)
+                        Text("仅在方寸最大化时忽略程序坞预留的空间，保留菜单栏。")
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }.toggleStyle(SettingsSwitchStyle())
+                .accessibilityLabel("强制最大化")
+                .accessibilityHint("仅在方寸最大化时忽略程序坞预留的空间，保留菜单栏。")
+                Divider().padding(.vertical, 2)
                 HStack(alignment: .top, spacing: 10) {
                     Image(systemName: state.model.accessibilityGranted ? "checkmark.shield" : "hand.raised")
                         .font(.system(size: 18)).foregroundStyle(state.model.accessibilityGranted ? Color.green : Color.orange).frame(width: 24)
@@ -399,18 +410,21 @@ private struct SettingsRootView: View {
             }
             SettingsCard {
                 HStack {
-                    Text("移到其他桌面").font(.system(size: 12, weight: .semibold))
+                    Text("移动窗口并跟随到目标桌面").font(.system(size: 12, weight: .semibold))
                     Spacer()
-                    Text("已注册 \(state.model.registeredDesktopShortcutCount) / 2")
+                    Text("已注册 \(state.model.registeredDesktopShortcutCount) / \(DesktopDirection.allCases.count)")
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                 }.padding(.bottom, 4)
-                shortcutRow("窗口移到上一桌面", shortcut: "⇧⌥⌘←", icon: "rectangle.on.rectangle")
-                shortcutRow("窗口移到下一桌面", shortcut: "⇧⌥⌘→", icon: "rectangle.on.rectangle")
+                shortcutRow("窗口移到上一桌面", shortcut: DesktopDirection.previous.shortcut, icon: "rectangle.on.rectangle")
+                shortcutRow("窗口移到下一桌面", shortcut: DesktopDirection.next.shortcut, icon: "rectangle.on.rectangle")
                 Divider().padding(.vertical, 2)
-                Text("移动当前操作的普通窗口，首尾桌面循环。移动后留在当前桌面，不跟随窗口。")
+                Text("在同一显示器的普通桌面间移动窗口并跟随切换，首尾循环，跳过全屏和分屏空间。")
                     .font(.system(size: 11)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
-                Text("需要辅助功能权限；只支持普通桌面，不包含全屏与分屏空间。")
+                Text("按下快捷键后请松开所有按键，切换完成前请勿移动鼠标。")
+                    .font(.system(size: 11)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text("需要辅助功能权限和可拖动的窗口标题栏。请在系统「调度中心」快捷键中启用默认的 ⌃← 和 ⌃→。")
                     .font(.system(size: 10)).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -426,7 +440,7 @@ private struct SettingsRootView: View {
 
     private var permissionCheckSummary: some View {
         HStack(spacing: 10) {
-            Text("已注册：布局 \(state.model.registeredShortcutCount)/\(WindowAction.allCases.count) · 桌面 \(state.model.registeredDesktopShortcutCount)/2")
+            Text("已注册：布局 \(state.model.registeredShortcutCount)/\(WindowAction.allCases.count) · 桌面 \(state.model.registeredDesktopShortcutCount)/\(DesktopDirection.allCases.count)")
                 .fontWeight(.medium)
             Spacer(minLength: 4)
             if let date = state.model.permissionCheckedAt {

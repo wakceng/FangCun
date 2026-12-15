@@ -12,7 +12,7 @@ struct ControlledFanReading: Codable, Equatable, Sendable {
     let mode: Int
 }
 
-private struct FanHardwareDiagnostic: Decodable, Sendable {
+struct FanHardwareDiagnostic: Decodable, Sendable {
     let phase: Int
     let fanIndex: Int
     let status: Int32
@@ -41,12 +41,25 @@ private struct FanHardwareDiagnostic: Decodable, Sendable {
     }
 }
 
-private struct FanHelperReply: Decodable, Sendable {
+struct FanHelperReply: Decodable, Sendable {
     let status: Int32
     let owned: Bool
     let sleeping: Bool
     let fans: [ControlledFanReading]
     let diagnostic: FanHardwareDiagnostic?
+    var remainingSeconds: Double? = nil
+    var countdownExpired: Bool? = nil
+}
+
+protocol FanControlBackend: AnyObject, Sendable {
+    func authorize() throws -> FanHelperReply
+    func request(_ verb: String, rpm: Int32) throws -> FanHelperReply
+    func setTimed(rpm: Int32, seconds: UInt32) throws -> FanHelperReply
+    func close() -> (restored: Bool, reply: FanHelperReply?)
+}
+
+extension FanControlBackend {
+    func request(_ verb: String) throws -> FanHelperReply { try request(verb, rpm: 0) }
 }
 
 private enum FanSessionError: LocalizedError {
@@ -88,7 +101,7 @@ private enum FanSessionError: LocalizedError {
 
 /// Queue-confined owner of the private privileged pipe. It never accepts a key,
 /// command line, executable argument, file path or environment from the UI.
-private final class FanSessionClient: @unchecked Sendable {
+private final class FanSessionClient: FanControlBackend, @unchecked Sendable {
     private var session: OpaquePointer?
     private var mayOwnManual = false
     private let bundle: URL
@@ -125,13 +138,24 @@ private final class FanSessionClient: @unchecked Sendable {
     }
 
     func request(_ verb: String, rpm: Int32 = 0) throws -> FanHelperReply {
+        try send(verb, rpm: rpm, seconds: 0)
+    }
+
+    func setTimed(rpm: Int32, seconds: UInt32) throws -> FanHelperReply {
+        try send("set", rpm: rpm, seconds: seconds)
+    }
+
+    private func send(_ verb: String, rpm: Int32, seconds: UInt32) throws -> FanHelperReply {
         guard let session else { throw FanSessionError.code(32) }
         if verb == "set" { mayOwnManual = true }
         var buffer = [CChar](repeating: 0, count: 8192)
-        let status = verb.withCString { fc_fan_session_request(session, $0, rpm, &buffer, buffer.count) }
+        let status = seconds > 0
+            ? fc_fan_session_request_timed(session, rpm, seconds, &buffer, buffer.count)
+            : verb.withCString { fc_fan_session_request(session, $0, rpm, &buffer, buffer.count) }
         guard status == 0 else { throw FanSessionError.code(status) }
         guard let text = String(validatingUTF8: buffer), let data = text.data(using: .utf8),
               let reply = try? JSONDecoder().decode(FanHelperReply.self, from: data),
+              reply.remainingSeconds.map({ $0.isFinite && $0 >= 0 && $0 <= Double(FanCountdown.maximumSeconds) && reply.owned }) ?? true,
               reply.fans.count <= 16,
               reply.status != 0 || (!reply.fans.isEmpty && Set(reply.fans.map(\.index)).count == reply.fans.count
                   && reply.fans.enumerated().allSatisfy { $0.offset == $0.element.index }),
@@ -194,6 +218,7 @@ final class FanControlService {
     private(set) var targetRPM: Double?
     private(set) var sessionActive = false
     private(set) var readings: [ControlledFanReading] = []
+    private(set) var countdown: FanCountdown?
     var manualActive: Bool { status == .manual }
     var canApply: Bool { (status == .ready || status == .manual) && sessionActive && commonRange != nil && !isBusy && !sleeping }
     var commonRange: ClosedRange<Double>? {
@@ -203,15 +228,18 @@ final class FanControlService {
     }
 
     private let preview: Bool
-    private let client: FanSessionClient
+    private let client: any FanControlBackend
     private let queue = DispatchQueue(label: "app.fangcun.fan-control", qos: .userInitiated)
     private var generation = 0
     private var sleeping = false
     private var heartbeat: Timer?
+    private let heartbeatInterval: TimeInterval
 
-    init(preview: Bool = false) {
+    init(preview: Bool = false, backend: (any FanControlBackend)? = nil, heartbeatInterval: TimeInterval = 2) {
+        precondition(heartbeatInterval.isFinite && heartbeatInterval > 0)
         self.preview = preview
-        client = FanSessionClient(bundle: .main)
+        client = backend ?? FanSessionClient(bundle: .main)
+        self.heartbeatInterval = heartbeatInterval
     }
 
     func authorize() async {
@@ -225,7 +253,7 @@ final class FanControlService {
         finish(result, success: "控制组件已就绪，尚未更改风扇转速。")
     }
 
-    func apply(rpm: Double) async {
+    func apply(rpm: Double, countdownSeconds: Int? = nil) async {
         guard canApply else { return }
         do {
             try FanSafety.validate(targetRPM: rpm, ranges: readings.map { .init(minimum: $0.minimumRPM, maximum: $0.maximumRPM) })
@@ -235,13 +263,31 @@ final class FanControlService {
             onChange?()
             return
         }
+        guard countdownSeconds.map({ (1...FanCountdown.maximumSeconds).contains($0) }) ?? true else {
+            message = "倒计时时间须在 1 秒到 24 小时之间。"
+            onChange?()
+            return
+        }
         let current = begin()
         message = "正在设置并读回确认风扇目标…"
         onChange?()
         let client = client
-        let result = await work { try client.request("set", rpm: Int32(rpm)) }
+        let result = await work {
+            if let seconds = countdownSeconds { return try client.setTimed(rpm: Int32(rpm), seconds: UInt32(seconds)) }
+            return try client.request("set", rpm: Int32(rpm))
+        }
         guard generation == current else { return }
         finish(result, success: "手动目标 \(Int(rpm)) RPM；实际转速需要时间稳定。")
+    }
+
+    func cancelCountdown() async {
+        guard canApply, countdown != nil else { return }
+        let current = begin()
+        let client = client
+        let result = await work { try client.request("cancel-timer") }
+        guard generation == current else { return }
+        let owned = (try? result.get().owned) == true
+        finish(result, success: owned ? "已取消倒计时，继续保持本次手动转速。" : "已读回确认系统自动控制。")
     }
 
     @discardableResult
@@ -266,6 +312,7 @@ final class FanControlService {
         let current = generation
         heartbeat?.invalidate()
         heartbeat = nil
+        countdown = nil
         isBusy = true
         onChange?()
         let client = client
@@ -315,9 +362,12 @@ final class FanControlService {
             sessionActive = true
             targetRPM = reply.owned ? reply.fans.first?.targetRPM : nil
             status = reply.owned ? .manual : .ready
-            message = success
+            updateCountdown(reply)
+            message = reply.countdownExpired == true && !reply.owned
+                ? "倒计时已结束，已读回确认恢复系统自动控制。" : success
             if reply.owned { startHeartbeat() }
         case .failure(let error):
+            countdown = nil
             status = (sessionActive || targetRPM != nil) ? .unconfirmed : .unavailable
             message = error.localizedDescription
             // Close asynchronously after any uncertain transaction. The helper
@@ -342,13 +392,13 @@ final class FanControlService {
 
     private func startHeartbeat() {
         heartbeat?.invalidate()
-        let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: heartbeatInterval, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self, !self.isBusy, self.manualActive else { return }
                 Task { await self.checkManualState() }
             }
         }
-        timer.tolerance = 0.2
+        timer.tolerance = min(0.2, heartbeatInterval / 10)
         heartbeat = timer
         RunLoop.main.add(timer, forMode: .common)
     }
@@ -364,10 +414,13 @@ final class FanControlService {
         switch result {
         case .success(let reply):
             readings = reply.fans
+            updateCountdown(reply)
             if !reply.owned {
                 targetRPM = nil
                 status = .ready
-                message = "已读回确认系统自动控制；未重新应用手动目标。"
+                message = reply.countdownExpired == true
+                    ? "倒计时已结束，已读回确认恢复系统自动控制。"
+                    : "已读回确认系统自动控制；未重新应用手动目标。"
                 heartbeat?.invalidate()
                 heartbeat = nil
             }
@@ -378,5 +431,11 @@ final class FanControlService {
             onChange?()
             _ = await stop()
         }
+    }
+
+    private func updateCountdown(_ reply: FanHelperReply) {
+        countdown = reply.owned ? reply.remainingSeconds.flatMap {
+            FanCountdown(remainingSeconds: $0, uptime: ProcessInfo.processInfo.systemUptime)
+        } : nil
     }
 }

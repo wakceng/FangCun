@@ -106,5 +106,31 @@ func testDesktopCycle() throws -> Int {
               "Desktop movement uses left and right arrows")
     try check(DesktopDirection.previous.shortcut == "⇧⌥⌘←" && DesktopDirection.next.shortcut == "⇧⌥⌘→",
               "Desktop movement retains the requested Shift-Option-Command modifiers")
+    let measured = DesktopDisplay(identifier: "main", spaces: [desktop(5), desktop(7), desktop(6)], active: id(6))
+    let wrap = try DesktopCycle.plan(displays: [measured, display("portrait", [9])], windowSpaces: [id(6)],
+                                     direction: .next, separateSpaces: true)
+    try check(wrap.destination == id(5) && wrap.route(on: measured)?.direction == .previous,
+              "Forward wrap walks left across the actual desktop order")
+    try check(wrap.route(on: measured)?.path.map(\.id) == [id(6), id(7), id(5)], "Wrap keeps intermediate steps")
+    try check(wrap.route(on: measured)?.progress(after: 0, active: id(5)) == nil, "Don't accept unexpected jumps")
+    try check(wrap.route(on: measured)?.progress(after: 1, active: id(7)) == nil, "Ignore unchanged active space")
+    try check(wrap.route(on: measured)?.progress(after: 0, active: id(7)) == 1, "Accept one ordinary step")
+    try check(wrap.route(on: measured)?.progress(after: 0, active: id(9)) == nil, "Don't follow a different display")
+    try check(wrap.route(on: display("main", [5, 7, 6])) == nil, "Never send input without active Space")
+    let reversed = DesktopDisplay(identifier: "main", spaces: measured.spaces, active: id(5))
+    try check(wrap.route(on: reversed) == nil, "Revalidate active desktop before dragging")
+    let back = try DesktopCycle.plan(displays: [reversed], windowSpaces: [id(5)], direction: .previous, separateSpaces: true)
+    try check(back.route(on: reversed)?.direction == .next, "Backward wrap walks right from the first desktop")
+    let gap = DesktopDisplay(identifier: "main", spaces: [
+        desktop(5), DesktopSpace(id: id(8), kind: .fullScreen), desktop(6)
+    ], active: id(5))
+    try check(back.route(on: gap)?.progress(after: 0, active: id(6)) == 2, "System can skip full-screen Spaces")
+    try check(back.route(on: gap)?.progress(after: 0, active: id(8)) == 1, "Full-screen can be an intermediate step")
+    try check(wrap.location(of: [id(5)]) == .destination, "Target membership")
+    try check(wrap.location(of: [id(6)]) == .source, "No-op submission is not a move")
+    try check(wrap.location(of: [id(7)]) == .other, "Intermediate membership is not success")
+    for unavailable: [DesktopSpaceID]? in [nil, [], [id(0)], [id(5), id(6)]] {
+        try check(wrap.location(of: unavailable) == .unknown, "Ambiguous Space readback")
+    }
     return count
 }

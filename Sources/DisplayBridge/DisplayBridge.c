@@ -63,19 +63,28 @@ static bool string_property_equals(io_registry_entry_t entry, CFStringRef key, C
 }
 
 // The requested display's CoreDisplay location identifies an exact framebuffer.
-// Its hardware pipe name (e.g. dispext0) also prefixes the AV endpoint name. Match
-// that complete name plus the registry hardware namespace, never monitor brand,
-// enumeration order, the default display, or a best-effort EDID score.
+// Its hardware pipe name (e.g. dispext0) also prefixes the AV endpoint name.
+// On Macs using the primary DCP for an external display, the framebuffer
+// is disp0 while its AV endpoint is dispextE. This is an exact hardware alias,
+// not a physical port/connector label or a fallback to another display.
+// Keep namespace and uniqueness checks; determine USB-C/HDMI via port state.
+static bool matches_endpoint_name(const char *name, const char *pipe) {
+    size_t length = strlen(pipe);
+    if (length && strncmp(name, pipe, length) == 0 && name[length] == ':') return true;
+    return strcmp(pipe, "disp0") == 0 && strncmp(name, "dispextE:", 9) == 0;
+}
+
+// Never match monitor brand, enumeration order, the default display, or a
+// best-effort EDID score: ambiguous hardware paths must remain an error.
 static bool matches_pipe(io_registry_entry_t proxy, const char *pipe, uint64_t namespace_id) {
     bool pipe_matches = false, namespace_matches = false;
-    size_t length = strlen(pipe);
     io_registry_entry_t current = proxy;
     IOObjectRetain(current);
     for (int depth = 0; current && depth < 20; depth++) {
         io_name_t name = {0};
         uint64_t identifier = 0;
         if (IORegistryEntryGetName(current, name) == KERN_SUCCESS &&
-            strncmp(name, pipe, length) == 0 && name[length] == ':') pipe_matches = true;
+            matches_endpoint_name(name, pipe)) pipe_matches = true;
         if (IORegistryEntryGetRegistryEntryID(current, &identifier) == KERN_SUCCESS && identifier == namespace_id)
             namespace_matches = true;
         io_registry_entry_t parent = 0;

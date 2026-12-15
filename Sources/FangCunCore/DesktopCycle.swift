@@ -35,10 +35,12 @@ public struct DesktopSpace: Equatable, Sendable {
 public struct DesktopDisplay: Equatable, Sendable {
     public let identifier: String
     public let spaces: [DesktopSpace]
+    public let active: DesktopSpaceID?
 
-    public init(identifier: String, spaces: [DesktopSpace]) {
+    public init(identifier: String, spaces: [DesktopSpace], active: DesktopSpaceID? = nil) {
         self.identifier = identifier
         self.spaces = spaces
+        self.active = active
     }
 }
 
@@ -51,6 +53,44 @@ public struct DesktopMovePlan: Equatable, Sendable {
     public let desktopCount: Int
 
     public var isNoOp: Bool { source == destination }
+
+    public enum Location: Equatable {
+        case destination, source, other, unknown
+    }
+
+    /// A transient, sticky or missing membership is never a confirmed move.
+    public func location(of memberships: [DesktopSpaceID]?) -> Location {
+        guard let memberships, memberships.count == 1, let current = memberships.first,
+              current.rawValue != 0 else { return .unknown }
+        if current == source { return .source }
+        return current == destination ? .destination : .other
+    }
+
+    /// Control-arrow doesn't wrap. Compute the physical direction from the
+    /// ordered Space list, including any full-screen Spaces along the way.
+    public func route(on display: DesktopDisplay) -> DesktopRoute? {
+        guard display.identifier == sourceDisplayIdentifier, display.active == source,
+              !isNoOp, let from = display.spaces.firstIndex(where: { $0.id == source && $0.kind == .desktop }),
+              let to = display.spaces.firstIndex(where: { $0.id == destination && $0.kind == .desktop })
+        else { return nil }
+        let step = from < to ? 1 : -1
+        let path = stride(from: from, through: to, by: step).map { display.spaces[$0] }
+        return DesktopRoute(direction: step > 0 ? .next : .previous, path: path)
+    }
+}
+
+public struct DesktopRoute: Equatable, Sendable {
+    public let direction: DesktopDirection
+    public let path: [DesktopSpace]
+
+    /// Never continue through a different ordinary desktop after an
+    /// unexpected jump. macOS may skip full-screen spaces during a drag.
+    public func progress(after index: Int, active: DesktopSpaceID) -> Int? {
+        guard path.indices.contains(index),
+              let next = path.firstIndex(where: { $0.id == active }), next > index,
+              path[(index + 1)..<next].allSatisfy({ $0.kind != .desktop }) else { return nil }
+        return next
+    }
 }
 
 public enum DesktopCycleError: Error, Equatable, Sendable {

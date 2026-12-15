@@ -176,14 +176,16 @@ int32_t fc_fan_session_open(const char *path, const char *hash, const char *bund
     return 0;
 }
 
-int32_t fc_fan_session_request(FC_FanSession *session, const char *verb, int32_t rpm,
-                               char *reply, size_t reply_size) {
+static int32_t request(FC_FanSession *session, const char *verb, int32_t rpm, uint32_t seconds,
+                       char *reply, size_t reply_size) {
     if (!session || !session->pipe || !verb || !reply) return EINVAL;
     char command[64];
     if (!strcmp(verb, "set")) {
-        if (rpm < 0 || rpm > 40000) return EINVAL;
-        snprintf(command, sizeof(command), "set %d\n", rpm);
-    } else if (!strcmp(verb, "probe") || !strcmp(verb, "auto") || !strcmp(verb, "heartbeat")) {
+        if (rpm <= 0 || rpm > 40000) return EINVAL;
+        if (seconds > 86400) return EINVAL;
+        if (seconds) snprintf(command, sizeof(command), "set %d %u\n", rpm, seconds);
+        else snprintf(command, sizeof(command), "set %d\n", rpm);
+    } else if (!strcmp(verb, "probe") || !strcmp(verb, "auto") || !strcmp(verb, "heartbeat") || !strcmp(verb, "cancel-timer")) {
         snprintf(command, sizeof(command), "%s\n", verb);
     } else return EINVAL;
     int fd = fileno(session->pipe);
@@ -195,6 +197,17 @@ int32_t fc_fan_session_request(FC_FanSession *session, const char *verb, int32_t
         sent += (size_t)result;
     }
     return read_line(fd, reply, reply_size, 30000);
+}
+
+int32_t fc_fan_session_request(FC_FanSession *session, const char *verb, int32_t rpm,
+                               char *reply, size_t reply_size) {
+    return request(session, verb, rpm, 0, reply, reply_size);
+}
+
+int32_t fc_fan_session_request_timed(FC_FanSession *session, int32_t rpm, uint32_t seconds,
+                                     char *reply, size_t reply_size) {
+    if (!seconds || seconds > 86400 || rpm <= 0 || rpm > 40000) return EINVAL;
+    return request(session, "set", rpm, seconds, reply, reply_size);
 }
 
 void fc_fan_session_close(FC_FanSession *session) {

@@ -19,7 +19,7 @@ enum DesktopWindowMoverError: LocalizedError {
         case .unsupportedWindow: return "请先退出全屏或最小化状态，并选中普通应用窗口。"
         case .windowChanged: return "前台窗口或其桌面已变化，本次操作未继续。"
         case .inaccessible(let error): return "无法读取前台窗口（辅助功能错误 \(error.rawValue)）。"
-        case .bridge(let status): return "系统未接受窗口跨桌面操作（错误 \(status)）。"
+        case .bridge(let status): return "无法读取桌面信息（错误 \(status)）。"
         case .topology(let error):
             switch error {
             case .multipleWindowSpaces: return "该窗口属于多个桌面，请先取消“分配给所有桌面”后再移动。"
@@ -35,6 +35,9 @@ struct DesktopWindowMoveResult {
     enum Outcome {
         case moved
         case onlyDesktop
+        case unchanged
+        case differentDesktop
+        case notFollowed
         /// Submission happened, but membership was not confirmed within the
         /// bounded observation period. Never display this outcome as success.
         case unconfirmed
@@ -48,14 +51,15 @@ struct DesktopWindowMoveResult {
         switch outcome {
         case .moved: return "窗口已移到桌面 \(plan.destinationIndex + 1)。"
         case .onlyDesktop: return "当前显示器只有一个普通桌面，无需移动。"
-        case .unconfirmed: return "已提交窗口移动，但尚未确认完成，请检查窗口位置。"
+        case .unchanged: return "窗口仍在原桌面。请检查 ⌃← / ⌃→ 和窗口标题栏能否拖动。"
+        case .notFollowed: return "窗口已移动，但未能确认当前显示器已切换到目标桌面。"
+        case .differentDesktop: return "窗口已离开原桌面，但没有到达目标桌面。"
+        case .unconfirmed: return "暂时无法读取窗口所在的桌面，请在调度中心确认。"
         }
     }
 }
 
-/// Moves the identified window only. It deliberately does not focus the target
-/// Space or emulate keyboard/mouse input. Package wiring and shortcut activation
-/// are separate, so this file stays inactive until SpacesBridge is linked.
+/// Menu and global hotkeys share the same target validation and readback.
 @MainActor
 final class DesktopWindowMover {
     private struct FocusedWindow {
@@ -65,19 +69,30 @@ final class DesktopWindowMover {
     }
 
     private var moveInProgress = false
+    private let drag = DesktopDrag()
 
-    func moveFocusedWindow(direction: DesktopDirection) async throws -> DesktopWindowMoveResult {
+    func releaseDrag() { drag.finish() }
+
+    func moveFocusedWindow(direction: DesktopDirection, applicationPID: pid_t? = nil) async throws -> DesktopWindowMoveResult {
         try Task.checkCancellation()
         guard !moveInProgress else { throw DesktopWindowMoverError.busy }
         let capabilities = fc_spaces_capabilities()
-        guard capabilities.can_read_spaces != 0, capabilities.can_resolve_window != 0,
-              capabilities.can_submit_move != 0 else { throw DesktopWindowMoverError.unavailable }
+        guard capabilities.can_read_spaces != 0, capabilities.can_resolve_window != 0 else { throw DesktopWindowMoverError.unavailable }
         moveInProgress = true
         defer { moveInProgress = false }
 
         // Remote AX access, rather than AXIsProcessTrusted's cached answer, is
         // authoritative. No permission dialog is opened by this operation.
-        let window = try focusedWindow()
+        if let applicationPID {
+            // A just-closed popover can keep FangCun frontmost for a run-loop turn.
+            for _ in 0..<10 where NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid() {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == applicationPID else {
+                throw DesktopWindowMoverError.windowChanged
+            }
+        }
+        let window = try focusedWindow(expectedPID: applicationPID)
         let membership = try windowSpaces(window.identifier)
         let displays = try desktopDisplays()
         let plan: DesktopMovePlan
@@ -92,49 +107,61 @@ final class DesktopWindowMover {
             return DesktopWindowMoveResult(outcome: .onlyDesktop, windowID: window.identifier, plan: plan)
         }
 
-        // Re-resolve the frontmost AX window immediately before submission. A
-        // focused-window change must never redirect this request to another ID.
-        let current = try focusedWindow()
-        guard current.applicationPID == window.applicationPID,
-              current.identifier == window.identifier,
-              CFEqual(current.element, window.element) else { throw DesktopWindowMoverError.windowChanged }
-        try Task.checkCancellation()
-        let status = fc_spaces_submit_window_move(window.identifier, plan.source.rawValue,
-                                                  plan.destination.rawValue)
-        guard status == FC_SPACES_OK else {
-            if status == FC_SPACES_AMBIGUOUS { throw DesktopWindowMoverError.windowChanged }
-            throw DesktopWindowMoverError.bridge(status)
+        guard let originalDisplay = displays.first(where: { $0.identifier == plan.sourceDisplayIdentifier }),
+              let route = plan.route(on: originalDisplay) else { throw DesktopWindowMoverError.windowChanged }
+        func liveDisplay() throws -> DesktopDisplay {
+            guard let display = try self.desktopDisplays().first(where: { $0.identifier == plan.sourceDisplayIdentifier })
+            else { throw DesktopWindowMoverError.windowChanged }
+            return display
         }
-
-        // The bridge's return value reports submission, not WindowServer
-        // completion. Observe this exact window for 1.2 s, with a fixed attempt
-        // cap as well. An individual system IPC can extend the final attempt.
-        // Submission cannot be cancelled. Keep observing in an independent
-        // task, and hold moveInProgress until it finishes even if the caller
-        // disables the module, sleeps, or re-registers its shortcuts.
-        return await Task { @MainActor in
-            let clock = ContinuousClock()
-            let deadline = clock.now.advanced(by: .milliseconds(1_200))
-            for observation in 0..<25 {
-                if clock.now >= deadline { break }
-                guard stillIdentifies(window) else { break }
-                if let spaces = try? windowSpaces(window.identifier),
-                   spaces.count == 1, spaces.first == plan.destination {
-                    return DesktopWindowMoveResult(outcome: .moved, windowID: window.identifier, plan: plan)
-                }
-                if observation == 24 || Task.isCancelled { break }
-                do { try await Task.sleep(nanoseconds: 50_000_000) }
-                catch { break }
-            }
-            return DesktopWindowMoveResult(outcome: .unconfirmed, windowID: window.identifier, plan: plan)
-        }.value
+        func validate() throws {
+            let current = try self.focusedWindow(expectedPID: window.applicationPID)
+            guard current.identifier == window.identifier, CFEqual(current.element, window.element),
+                  try self.windowSpaces(window.identifier) == [plan.source], try liveDisplay() == originalDisplay
+            else { throw DesktopWindowMoverError.windowChanged }
+        }
+        try await drag.waitForRelease()
+        try validate()
+        try await drag.carry(element: window.element, id: window.identifier, pid: window.applicationPID,
+                             route: route, display: liveDisplay, validate: validate)
+        return await observeMove(window, plan: plan)
     }
 
-    private func focusedWindow() throws -> FocusedWindow {
+    // Moving off-screen can invalidate AX focus. Read the *original* CG window
+    // even after focus changes. Never redirect to the newly focused window.
+    private func observeMove(_ window: FocusedWindow, plan: DesktopMovePlan) async -> DesktopWindowMoveResult {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(1_200))
+        var outcome = DesktopWindowMoveResult.Outcome.unconfirmed
+        repeat {
+            let owner = fc_spaces_window_owner(window.identifier)
+            if owner != 0 && owner != window.applicationPID { outcome = .unconfirmed; break }
+            let spaces = owner == window.applicationPID ? try? windowSpaces(window.identifier) : nil
+            switch plan.location(of: spaces) {
+            case .destination:
+                let active = try? desktopDisplays().first(where: { $0.identifier == plan.sourceDisplayIdentifier })?.active
+                if active == plan.destination {
+                    return DesktopWindowMoveResult(outcome: .moved, windowID: window.identifier, plan: plan)
+                }
+                outcome = .notFollowed
+            case .source: outcome = .unchanged
+            case .other: outcome = .differentDesktop
+            case .unknown: outcome = .unconfirmed
+            }
+            if clock.now >= deadline || Task.isCancelled { break }
+            do { try await Task.sleep(for: .milliseconds(50)) } catch { break }
+        } while true
+        return DesktopWindowMoveResult(outcome: outcome, windowID: window.identifier, plan: plan)
+    }
+
+    private func focusedWindow(expectedPID: pid_t?) throws -> FocusedWindow {
         guard let application = NSWorkspace.shared.frontmostApplication,
               !application.isTerminated, application.processIdentifier > 0,
               application.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
             throw DesktopWindowMoverError.noFocusedWindow
+        }
+        if let expectedPID, expectedPID != application.processIdentifier {
+            throw DesktopWindowMoverError.windowChanged
         }
         let app = AXUIElementCreateApplication(application.processIdentifier)
         AXUIElementSetMessagingTimeout(app, 0.4)
@@ -158,29 +185,10 @@ final class DesktopWindowMover {
         var identifier = kCGNullWindowID
         try requireAXSuccess(fc_spaces_window_id(element, &identifier))
         let focused = FocusedWindow(element: element, applicationPID: pid, identifier: identifier)
-        guard identifier != kCGNullWindowID, ownsWindow(focused) else {
+        guard identifier != kCGNullWindowID, fc_spaces_window_owner(identifier) == pid else {
             throw DesktopWindowMoverError.windowChanged
         }
         return focused
-    }
-
-    private func stillIdentifies(_ window: FocusedWindow) -> Bool {
-        var identifier = kCGNullWindowID
-        return fc_spaces_window_id(window.element, &identifier) == .success &&
-            identifier == window.identifier && ownsWindow(window)
-    }
-
-    private func ownsWindow(_ window: FocusedWindow) -> Bool {
-        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.identifier) as? [[String: Any]] else {
-            return false
-        }
-        let matching = list.filter {
-            ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == window.identifier
-        }
-        guard matching.count == 1, let record = matching.first,
-              (record[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == window.applicationPID,
-              (record[kCGWindowLayer as String] as? NSNumber)?.intValue == 0 else { return false }
-        return true
     }
 
     private func desktopDisplays() throws -> [DesktopDisplay] {
@@ -193,6 +201,7 @@ final class DesktopWindowMover {
                   let spaces = display["spaces"] as? [[String: Any]] else {
                 throw DesktopWindowMoverError.bridge(Int32(FC_SPACES_INVALID_REPLY))
             }
+            let active = (display["active"] as? NSNumber).map { DesktopSpaceID(rawValue: $0.uint64Value) }
             return DesktopDisplay(identifier: identifier, spaces: try spaces.map { space in
                 guard let id = space["id"] as? NSNumber, let kind = space["type"] as? NSNumber else {
                     throw DesktopWindowMoverError.bridge(Int32(FC_SPACES_INVALID_REPLY))
@@ -204,7 +213,7 @@ final class DesktopWindowMover {
                 default: type = .other(kind.int32Value)
                 }
                 return DesktopSpace(id: DesktopSpaceID(rawValue: id.uint64Value), kind: type)
-            })
+            }, active: active)
         }
     }
 

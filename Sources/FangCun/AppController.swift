@@ -147,6 +147,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSPopoverDelegate, N
             if self.model.perform(action, applicationPID: target) {
                 owner.performClose(nil)
             }
+        }, moveDesktop: { [weak self, weak owner] direction in
+            guard let self, let owner, self.popover === owner else { return }
+            self.popoverDismissal.menuActionWillRun()
+            let target = self.targetApplicationPID
+            owner.performClose(nil)
+            self.model.moveWindow(to: direction, applicationPID: target)
         }, quit: { NSApp.terminate(nil) }, onLayoutMenuTrackingChanged: { [weak self, weak owner] tracking in
             guard let self, let owner, self.popover === owner else { return }
             self.popoverDismissal.setMenuTracking(tracking)

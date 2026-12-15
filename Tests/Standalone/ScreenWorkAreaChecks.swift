@@ -157,5 +157,44 @@ func testScreenWorkAreas() throws -> Int {
               "Cross-display movement preserves half-size geometry using corrected source and destination")
     try check(WindowLayout.fitting(CGRect(x: 0, y: 38, width: 1512, height: 944), in: sourceAX) == sourceAX,
               "Restore fitting uses the same corrected work area as maximization")
+
+    // Measured on a 1920×1080 desktop with a hidden bottom Dock. The OS
+    // continued to report a 90 pt reservation and the app was 91 pt short.
+    let main = CGRect(x: 0, y: 0, width: 1920, height: 1080)
+    let reserved = CGRect(x: 0, y: 90, width: 1920, height: 960)
+    let clamped = CGRect(x: 0, y: 30, width: 1920, height: 959)
+    let target = CGRect(x: 0, y: 30, width: 1920, height: 1050)
+    func forced(_ screen: CGRect, _ visible: CGRect, safeTop: CGFloat = 0) -> CGRect? {
+        ScreenWorkArea.maximizedFrame(screenFrame: screen, visibleFrame: visible, safeTopInset: safeTop)
+    }
+    try check(forced(main, reserved).map { axFrame($0, desktopTop: main.maxY) } == target,
+              "A forced maximize reaches the physical bottom below the 30 pt menu bar")
+    try check(forced(main, CGRect(x: 0, y: 0, width: 1920, height: 1050)) == forced(main, reserved),
+              "A late Dock transition must not change the forced target")
+    try check(forced(notebook, notebook, safeTop: 38) == expectedNotebook,
+              "The safe area protects a camera housing while the menu is hidden")
+    try check(forced(notebook, dockStates[2], safeTop: 30) == expectedNotebook,
+              "The camera inset and menu height must not be added together")
+    let portrait = CGRect(x: -1080, y: -150, width: 1080, height: 1920)
+    let portraitReserved = CGRect(x: -985, y: -150, width: 985, height: 1890)
+    try check(forced(portrait, portraitReserved).map { axFrame($0, desktopTop: main.maxY) }
+              == CGRect(x: -1080, y: -660, width: 1080, height: 1890),
+              "A forced maximize on a portrait display uses its own top and negative origin")
+    try check(forced(main, .zero) == nil && forced(main, reserved, safeTop: .nan) == nil &&
+              forced(main, reserved, safeTop: main.height) == nil && forced(main, portrait) == nil,
+              "Reject invalid geometry instead of moving an unrelated window")
+    try check(ScreenWorkArea.dockGap(actual: clamped, target: target, edge: .bottom) == 91,
+              "Recognize a window clamped to the stale bottom work area")
+    for edge in ScreenWorkArea.DockEdge.allCases {
+        let narrow = CGRect(x: edge == .left ? 80 : 0, y: 30,
+                            width: edge == .bottom ? 1920 : 1840, height: edge == .bottom ? 970 : 1050)
+        try check(ScreenWorkArea.dockGap(actual: narrow, target: target, edge: edge) == 80,
+                  "Detect a single reserved strip at the requested edge")
+        for unrelated in [target, target.offsetBy(dx: 0, dy: 20), clamped.offsetBy(dx: 50, dy: 0),
+                          CGRect(x: 0, y: 30, width: 1920, height: 525), .zero] {
+            try check(ScreenWorkArea.dockGap(actual: unrelated, target: target, edge: edge) == nil,
+                      "Do not retry a filled, moved, split or invalid window")
+        }
+    }
     return count
 }

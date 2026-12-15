@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <signal.h>
+#include <sys/socket.h>
 static unsigned checks;
 #define CHECK(x) do{checks++;if(!(x)){fprintf(stderr,"FAIL %d:%s\n",__LINE__,#x);exit(1);}}while(0)
 static _Atomic int keep_writing;
@@ -16,6 +17,19 @@ static void *slow_reply(void *unused) {
         usleep(10000);
     }
     return NULL;
+}
+static void check_command(const char *verb,int32_t rpm,uint32_t seconds,const char *expected) {
+    int pair[2];CHECK(socketpair(AF_UNIX,SOCK_STREAM,0,pair)==0);
+    FC_FanSession session={.pipe=fdopen(pair[0],"r+")};CHECK(session.pipe!=NULL);
+    const char answer[]="{\"status\":0}\n";
+    CHECK(write(pair[1],answer,sizeof(answer)-1)==sizeof(answer)-1);
+    char reply[128]={0};
+    int32_t status=seconds ? fc_fan_session_request_timed(&session,rpm,seconds,reply,sizeof(reply))
+                          : fc_fan_session_request(&session,verb,rpm,reply,sizeof(reply));
+    CHECK(status==0);CHECK(!strcmp(reply,answer));
+    char received[64]={0};ssize_t length=read(pair[1],received,sizeof(received)-1);
+    CHECK(length==(ssize_t)strlen(expected));CHECK(!strcmp(received,expected));
+    fclose(session.pipe);close(pair[1]);
 }
 int main(void) {
     pid_t process = 0;
@@ -66,5 +80,14 @@ int main(void) {
         usleep(1000);
     }
     CHECK(reaped);
+    check_command("set",1800,0,"set 1800\n");
+    check_command("set",1800,60,"set 1800 60\n");
+    check_command("set",40000,86400,"set 40000 86400\n");
+    check_command("cancel-timer",0,0,"cancel-timer\n");
+    CHECK(fc_fan_session_request_timed(NULL,1800,0,result,sizeof(result))==EINVAL);
+    CHECK(fc_fan_session_request_timed(NULL,1800,86401,result,sizeof(result))==EINVAL);
+    CHECK(fc_fan_session_request_timed(NULL,0,60,result,sizeof(result))==EINVAL);
+    CHECK(fc_fan_session_request_timed(NULL,-1,60,result,sizeof(result))==EINVAL);
+    CHECK(fc_fan_session_request_timed(NULL,40001,60,result,sizeof(result))==EINVAL);
     printf("Fan session protocol mock checks passed (%u assertions); no authorization or hardware.\n",checks);
 }

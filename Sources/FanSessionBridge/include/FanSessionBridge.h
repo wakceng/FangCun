@@ -11,9 +11,12 @@ int32_t fc_fan_session_open(const char *helper_path, const char *expected_cdhash
                             const char *app_bundle_path, FC_FanSession **session);
 // Detail for a structured helper startup error returned on this calling thread.
 int32_t fc_fan_session_startup_error_detail(void);
-// Fixed verbs only: probe, set(integer RPM), auto, heartbeat. No arbitrary key,
+// Fixed verbs only: probe, set(integer RPM), auto, heartbeat, cancel-timer. No arbitrary key,
 // executable, file, environment, or shell command reaches the privileged side.
 int32_t fc_fan_session_request(FC_FanSession *session, const char *verb, int32_t rpm,
                                char *reply, size_t reply_size);
+// A timed positive RPM target, restored to automatic after 1...86400 seconds.
+int32_t fc_fan_session_request_timed(FC_FanSession *session, int32_t rpm, uint32_t seconds,
+                                     char *reply, size_t reply_size);
 void fc_fan_session_close(FC_FanSession *session);
 #endif

@@ -22,12 +22,13 @@ final class DashboardPanelController: NSViewController {
     private let root: DashboardPanel
 
     init(model: AppModel, openSettings: @escaping (String) -> Void,
-         performLayout: @escaping (WindowAction) -> Void, quit: @escaping () -> Void,
+         performLayout: @escaping (WindowAction) -> Void, moveDesktop: @escaping (DesktopDirection) -> Void,
+         quit: @escaping () -> Void,
          onLayoutMenuTrackingChanged: @escaping (Bool) -> Void = { _ in }) {
         let state = PanelState(model: model)
         self.state = state
         root = DashboardPanel(state: state, openSettings: openSettings, performLayout: performLayout,
-                              quit: quit, onLayoutMenuTrackingChanged: onLayoutMenuTrackingChanged)
+                              moveDesktop: moveDesktop, quit: quit, onLayoutMenuTrackingChanged: onLayoutMenuTrackingChanged)
         super.init(nibName: nil, bundle: nil)
         view = NSHostingView(rootView: root)
         preferredContentSize = NSSize(width: 460, height: 700)
@@ -66,6 +67,7 @@ private struct DashboardPanel: View {
     @ObservedObject var state: PanelState
     let openSettings: (String) -> Void
     let performLayout: (WindowAction) -> Void
+    let moveDesktop: (DesktopDirection) -> Void
     let quit: () -> Void
     let onLayoutMenuTrackingChanged: (Bool) -> Void
     var renderingPreview = false
@@ -168,7 +170,9 @@ private struct DashboardPanel: View {
         let actual = fans.compactMap { $0.actualRPM.value }.reduce(0, +)
         let maximum = fans.compactMap { $0.maximumRPM.value }.reduce(0, +)
         let detail: String
-        if fans.count == 1, let fan = fans.first {
+        if let countdown = model.fanControl.countdown, model.fanControl.manualActive {
+            detail = "恢复自动 " + countdown.label(at: ProcessInfo.processInfo.systemUptime)
+        } else if fans.count == 1, let fan = fans.first {
             let minimum = fan.minimumRPM.status == .available ? fan.minimumRPM.value : nil
             let maximum = fan.maximumRPM.status == .available ? fan.maximumRPM.value : nil
             detail = "\(minimum.map { String(format: "%.0f", $0) } ?? "—")–\(maximum.map { String(format: "%.0f", $0) } ?? "—") RPM · 调速"
@@ -242,7 +246,7 @@ private struct DashboardPanel: View {
             case .halves: return "二分屏"
             case .quarters: return "四角"
             case .thirds: return "三分屏"
-            case .arrange: return "整理与跨屏"
+            case .arrange: return "整理与移动"
             }
         }
 
@@ -267,7 +271,8 @@ private struct DashboardPanel: View {
             HStack {
                 Label("窗口整理", systemImage: "rectangle.split.2x2").font(.system(size: 12, weight: .semibold))
                 Spacer()
-                Text("\(WindowAction.allCases.count) 项布局").font(.system(size: 10)).foregroundStyle(.secondary)
+                Text("\(WindowAction.allCases.count) 项布局 · \(DesktopDirection.allCases.count) 项桌面移动")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             windowStatus
             ForEach(LayoutSection.allCases, id: \.self) { section in
@@ -304,38 +309,56 @@ private struct DashboardPanel: View {
                 layoutGrid(section.actions, columns: 3, compact: false)
             case .arrange:
                 layoutGrid([.maximize, .center, .restore], columns: 3, compact: false)
-                layoutGrid([.previousDisplay, .nextDisplay], columns: 2, compact: true)
+                layoutGrid([.previousDisplay, .nextDisplay], columns: 2, compact: true, includeDesktops: true)
+                Text("跨桌面时会跟随窗口。按下快捷键后请松开所有按键，切换期间请勿移动鼠标。")
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
     }
 
-    private func layoutGrid(_ actions: [WindowAction], columns: Int, compact: Bool) -> some View {
+    private func layoutGrid(_ actions: [WindowAction], columns: Int, compact: Bool,
+                            includeDesktops: Bool = false) -> some View {
         // Section-specific column counts preserve spatial pairs and avoid
         // orphaned controls while retaining every action directly in the panel.
         let items = Array(repeating: GridItem(.flexible(), spacing: 7), count: columns)
         return LazyVGrid(columns: items, spacing: 6) {
             ForEach(actions, id: \.rawValue) { action in
-                layoutButton(action, compact: compact)
+                layoutButton(title: action.title, icon: Image(nsImage: action.layoutIcon),
+                             shortcut: action.shortcut, compact: compact, condensed: condensedTitle(action)) {
+                    performLayout(action)
+                }
+            }
+            if includeDesktops {
+                ForEach(DesktopDirection.allCases, id: \.rawValue) { direction in
+                    let title = direction == .previous ? "移到上一桌面" : "移到下一桌面"
+                    layoutButton(title: title, icon: Image(systemName: "rectangle.on.rectangle"),
+                                 shortcut: direction.shortcut, compact: compact) {
+                        moveDesktop(direction)
+                    }
+                    .accessibilityHint("将当前窗口移到同一显示器的相邻桌面并切换到该桌面。切换期间请勿移动鼠标。")
+                }
             }
         }
     }
 
     private var canArrange: Bool { model.windowManagementEnabled && model.accessibilityGranted && !model.preview }
 
-    private func layoutButton(_ action: WindowAction, compact: Bool) -> some View {
-        Button { performLayout(action) } label: {
+    private func layoutButton(title: String, icon: Image, shortcut: String, compact: Bool,
+                              condensed: String? = nil, perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
             Group {
                 if compact {
                     HStack(spacing: 6) {
-                        layoutLabel(action)
-                        shortcutBadge(action)
+                        layoutLabel(title, icon: icon)
+                        shortcutBadge(shortcut)
                     }
                     .frame(maxWidth: .infinity, minHeight: 32)
                     .padding(.horizontal, 9)
                 } else {
                     VStack(spacing: 4) {
-                        layoutLabel(action, condensed: true, centered: true)
-                        shortcutBadge(action)
+                        layoutLabel(condensed ?? title, icon: icon, centered: true)
+                        shortcutBadge(shortcut)
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 52)
@@ -345,14 +368,14 @@ private struct DashboardPanel: View {
             .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 7))
             .contentShape(RoundedRectangle(cornerRadius: 7))
         }
-        .buttonStyle(.plain).disabled(!canArrange).help("\(action.title) · \(action.shortcut)")
-        .accessibilityLabel("\(action.title)，\(action.shortcut)")
+        .buttonStyle(.plain).disabled(!canArrange).help("\(title) · \(shortcut)")
+        .accessibilityLabel("\(title)，\(shortcut)")
     }
 
-    private func layoutLabel(_ action: WindowAction, condensed: Bool = false, centered: Bool = false) -> some View {
+    private func layoutLabel(_ title: String, icon: Image, centered: Bool = false) -> some View {
         HStack(spacing: 6) {
-            Image(nsImage: action.layoutIcon).frame(width: 20, height: 18).accessibilityHidden(true)
-            Text(condensed ? condensedTitle(action) : action.title).font(.system(size: 11)).lineLimit(1)
+            icon.frame(width: 20, height: 18).accessibilityHidden(true)
+            Text(title).font(.system(size: 11)).lineLimit(1)
                 .frame(maxWidth: centered ? nil : .infinity, alignment: .leading)
         }
     }
@@ -369,8 +392,8 @@ private struct DashboardPanel: View {
         }
     }
 
-    private func shortcutBadge(_ action: WindowAction) -> some View {
-        Text(action.shortcut).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
+    private func shortcutBadge(_ shortcut: String) -> some View {
+        Text(shortcut).font(.system(size: 10, weight: .medium)).foregroundStyle(.secondary)
             .fixedSize(horizontal: true, vertical: false)
             .padding(.horizontal, 6).padding(.vertical, 2)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 4))
